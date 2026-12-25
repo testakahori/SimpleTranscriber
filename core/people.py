@@ -1,6 +1,6 @@
 """人物マスタ（呼び名→正式表記、声紋ファイル、役職）"""
 import re
-from pathlib import Path
+from functools import lru_cache
 
 import yaml
 
@@ -27,29 +27,81 @@ def save_people(people: list[dict]) -> None:
         yaml.safe_dump({"people": people}, f, allow_unicode=True, sort_keys=False)
 
 
-def apply_aliases(text: str, people: list[dict] | None = None) -> str:
-    """文字起こしテキスト内の呼び名を正式表記に置換する（長い呼び名から順に）"""
-    if people is None:
-        people = load_people()
-    pairs = []
+_TITLE = re.compile(r"(?:さん|さま|様|氏|君|くん|先生|部長|課長|社長|主任|係長|教授|殿)")
+_TITLE_END = re.compile(_TITLE.pattern + r"$")
+_BOUNDARY = re.compile(r"[\s、。，,！？!?・:：/|「」『』（）()\[\]]")
+_KANJI = re.compile(r"[一-鿿々]")
+
+
+@lru_cache(maxsize=8)
+def _name_pattern(terms):
+    return re.compile("|".join([r"<[^>]*>"] + [re.escape(t) for t in sorted(terms, key=len, reverse=True)]))
+
+
+def _name_context(match) -> bool:
+    """表記統一と校正・照合の人名判定で同じ境界を使う。"""
+    term = match.group()
+    before = match.string[match.start() - 1] if match.start() else ""
+    after = match.string[match.end():]
+    if _TITLE.match(after) or _TITLE_END.search(term):
+        return True
+    left = not before or _BOUNDARY.match(before)
+    right = not after or _BOUNDARY.match(after)
+    # 「はまだ仮の記録」のように、助詞と副詞をつないだだけでも名字になる。
+    if len(term) == 1 or re.fullmatch(r"[ぁ-ゖー]{2,3}", term):
+        return bool(left and right)
+    if re.fullmatch(r"[A-Za-z0-9_]+", term):
+        return not re.match(r"\w", before, re.ASCII) and not re.match(r"\w", after, re.ASCII)
+    if _KANJI.match(term[0]) and _KANJI.match(before):
+        return False
+    if _KANJI.match(term[-1]) and _KANJI.match(after):
+        return False
+    if re.fullmatch(r"[ぁ-ゖー]+", term):
+        return bool((left or not re.match(r"[ぁ-ゖー]", before))
+                    and (right or re.match(r"(?:が|は|に|の|と|を|へ|も|です|から)", after)))
+    if re.fullmatch(r"[ァ-ヺー]+", term):
+        return not re.match(r"[ァ-ヺー]", before) and not re.match(r"[ァ-ヺー]", after)
+    return True
+
+
+def name_matches(text: str, names: dict):
+    if names:
+        for m in _name_pattern(tuple(sorted(names))).finditer(text):
+            if m.group() in names and _name_context(m):
+                yield m
+
+
+def alias_map(people: list[dict]) -> dict:
+    """同名の別人がいる呼び名は自動変換しない。正式表記は短い別名から保護する。"""
+    names = {}
     for p in people:
         display = p.get("display_name", "")
-        for alias in (p.get("aliases") or []):
-            alias = str(alias).strip()
-            if alias and alias != display:
-                pairs.append((alias, display))
-    pairs.sort(key=lambda x: len(x[0]), reverse=True)
-    if not pairs:
+        if not display:
+            continue
+        for alias in [display, *(p.get("aliases") or [])]:
+            term = str(alias).strip()
+            if term:
+                names.setdefault(term, set()).add(display)
+    return {t: next(iter(options)) if len(options) == 1 else t for t, options in names.items()}
+
+
+def normalize_names(text: str, names: dict) -> str:
+    if not names:
         return text
-    # 既に正式表記になっている箇所・HTMLタグは置換しない（「坪内」→「坪内太郎」が
-    # 何度も適用されて「坪内太郎太郎」になるのを防ぐ）
-    import re
-    displays = sorted({d for _, d in pairs}, key=len, reverse=True)
-    alias_map = dict(pairs)
-    pattern = re.compile("|".join(
-        [r"<[^>]*>"] + [re.escape(d) for d in displays] + [re.escape(a) for a, _ in pairs]))
-    return pattern.sub(lambda m: alias_map.get(m.group(0), m.group(0))
-                       if m.group(0) not in displays else m.group(0), text)
+    def replace(m):
+        term = m.group()
+        if term not in names or not _name_context(m):
+            return term
+        display = names[term]
+        title = _TITLE_END.search(term)
+        if title and title.start() >= 2 and not _TITLE_END.search(display):
+            return display + title.group()
+        return display
+    return _name_pattern(tuple(sorted(names))).sub(replace, text)
+
+
+def apply_aliases(text: str, people: list[dict] | None = None) -> str:
+    return normalize_names(text, alias_map(load_people() if people is None else people))
 
 
 def initial_prompt_terms(people: list[dict] | None = None) -> list[str]:

@@ -1,6 +1,7 @@
 """議事録・要約に使った入力を記録し、文字起こしとの食い違いを知らせる。"""
 import datetime
 import hashlib
+import html
 import json
 import threading
 from pathlib import Path
@@ -26,6 +27,47 @@ def inputs(job: dict) -> dict:
 
 def fingerprint(source: dict) -> str:
     return digest(json.dumps(source, sort_keys=True, ensure_ascii=False))
+
+
+def companion(job_dir: Path, filename: str, source: dict) -> str:
+    """同じ入力で生成された、外部編集のないもう一方の文書だけを比較に使う。"""
+    other = next((name for name in DOCUMENTS if name != filename), None)
+    if not other or filename not in DOCUMENTS:
+        return ""
+    try:
+        records = output.load_json(job_dir, INDEX, {})
+        entry = records.get(other) if isinstance(records, dict) else None
+        if not isinstance(entry, dict) or entry.get("input_hash") != fingerprint(source):
+            return ""
+        content = (job_dir / other).read_text(encoding="utf-8")
+        return content if entry.get("content_hash") == digest(content) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def comparison_notice(job: dict, filename: str) -> str:
+    """両文書と文字起こしが照合した版のままのときだけ、両タブで該当発言を表示する。"""
+    directory = Path(job["job_dir"])
+    records = output.load_json(directory, INDEX, {})
+    if filename not in DOCUMENTS or not isinstance(records, dict):
+        return ""
+    for name in DOCUMENTS:
+        record = records.get(name)
+        if not isinstance(record, dict):
+            continue
+        report = record.get("verification")
+        if not isinstance(report, dict) or not report.get("peer_conflicts"):
+            continue
+        other = next(x for x in DOCUMENTS if x != name)
+        if (records.get(other) is None or status(job, name) != "current" or status(job, other) != "current"
+                or report.get("companion_hash") != records[other].get("content_hash")):
+            continue
+        notes = [html.escape(s) for s in report["peer_conflicts"] if isinstance(s, str)]
+        if notes:
+            return (f"⚠️ **保存済みの{Path(other).stem}に原文と食い違う可能性があります。** "
+                    "照合した発言を示します。保存済みの本文は変更していません。\n\n"
+                    + "\n".join(f"- {s}" for s in dict.fromkeys(notes)))
+    return ""
 
 
 def save(job_dir: Path, filename: str, content: str, source: dict, verification: dict | None = None) -> None:

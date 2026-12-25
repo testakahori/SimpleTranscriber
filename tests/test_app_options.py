@@ -49,9 +49,14 @@ class SilenceGuardUITest(unittest.TestCase):
                 guard = next(c for c in start.inputs if c.label == "無音付近の誤認識を除外（内部スキップ）")
                 self.assertFalse(guard.interactive)
                 speed_change = next(fn for fn in demo.fns.values() if fn.outputs == [guard])
-                for speed in ("accurate", "balanced", "fast"):
+                decoding = next(c for c in start.inputs if c.label == "認識方式")
+                decoding_change = next(fn for fn in demo.fns.values() if fn.outputs == [decoding])
+                speed_input = next(c for c in start.inputs if c.label == "文字起こしの速さ")
+                self.assertIn("hybrid", [value for _, value in speed_input.choices])
+                for speed in ("accurate", "balanced", "hybrid", "fast"):
                     update = speed_change.fn(speed)
-                    self.assertEqual(update["interactive"], speed != "fast")
+                    self.assertEqual(update["interactive"], speed not in ("fast", "hybrid"))
+                    self.assertEqual(decoding_change.fn(speed)["interactive"], update["interactive"])
                     self.assertNotIn("value", update)  # 速さを戻してもユーザーのON/OFFは保つ
                 for enabled in (False, True):
                     bound.arguments.update(files=["test.wav"], speed="accurate", silence_guard=enabled,

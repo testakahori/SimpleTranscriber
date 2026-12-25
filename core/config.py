@@ -29,7 +29,7 @@ DEFAULTS = {
     "whisper": {
         "model": "auto",  # auto | large-v3 | large-v3-turbo | kotoba-whisper-v2.0 | medium | small
         "language": "ja",  # ja | auto
-        "speed": "accurate",  # accurate | balanced | fast
+        "speed": "accurate",  # accurate | hybrid | balanced | fast
         "decoding": "stable",  # stable: 抜け・繰り返し抑制 | context: 従来の文脈・用語優先
         "silence_guard": True,  # 無音付近の誤認識を内部で除外。雑音で停滞する録音ではOFFを試す
     },

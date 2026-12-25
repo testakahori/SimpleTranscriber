@@ -53,6 +53,10 @@ def inside_word(token: str, nxt: str) -> bool:
         return True
     if _is_katakana(t[-1]) and _is_katakana(n[0]):   # 「グ|ーグル」「エ|ージェント」
         return True
+    # Whisperが先頭だけを前の発話に置く「Go|ogle」「L|INE」。英単語間の空白は尊重する。
+    if (not token[-1].isspace() and not nxt[0].isspace() and t[-1].isascii() and t[-1].isalpha()
+            and n[0].isascii() and n[0].isalpha() and (n[0].islower() or len(t) == 1)):
+        return True
     if t[-1].isdigit() and (n[0].isdigit() or n[0] in "万億千百円%％"):  # 「1|万円」
         return True
     # 漢字1文字の直後が漢字（「平、岡」のような分断を防ぐ）
@@ -165,8 +169,16 @@ def boundary_kind(tail: str, nxt: str) -> str:
     return ""
 
 
+def embedded_reply(left: str, right: str) -> bool:
+    """「と｜はい｜え」「違｜うん｜です」などの語中にある相づちと同じ音。"""
+    return ((left.endswith("と") and right.startswith("はいえ"))
+            or (left.endswith(("違", "思", "言", "使", "行", "買", "合")) and right.startswith("うんで")))
+
+
 def _mark_for(tail: str, gap: float, space_break: bool, nxt: str, ahead: str = "") -> str:
     """ahead: 次の単語から数語分（形態素解析用。nxt だけだと「どう|いう」が1語と分からない）"""
+    if embedded_reply(tail, ahead or nxt):
+        return ""
     mark = _base_mark(tail, gap, space_break, nxt)
     if mark in ("。", "、") and nxt:
         kind = boundary_kind(tail, ahead or nxt)
@@ -242,8 +254,11 @@ def repair_words(words: list[dict], labels: list | None = None) -> int:
         n = nxt.get("word", "").strip()
         tail = "".join(x["word"] for x in words[max(0, i - 3):i]) + body
         kind = boundary_kind(tail, "".join(x.get("word", "") for x in words[i + 1:i + 4]))
-        if inside_word(body, n):
+        if inside_word(body, nxt["word"]):
             b = body.strip()
+            if (b[-1].isascii() and b[-1].isalpha()
+                    and (token.endswith("、") or (labels and labels[i] != labels[i + 1]) or len(b) > 2)):
+                continue
             # 数字の並び「200、200」「2、3」、漢字1文字の語末「広報、学生」はWhisper自身が
             # 書いた区切りのことが多いので、形態素解析でも語の途中の時だけ消す
             whisper_like = b[-1].isdigit() or (len(b) == 1 and _is_kanji(b)) or (

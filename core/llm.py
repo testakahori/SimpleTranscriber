@@ -1,5 +1,7 @@
 """LLM連携: Ollama 上の gemma4 だけで動く（完全ローカル・外部APIには送らない）"""
 import logging
+import re
+from functools import lru_cache
 
 import httpx
 
@@ -27,14 +29,16 @@ OUTPUT_RESERVE = 6144  # 生成分のために空けておくトークン数（�
 
 
 def generate(settings: dict, system: str, user_text: str, think: bool | None = None,
-             temperature: float | None = None, output_reserve: int = OUTPUT_RESERVE) -> str:
+             temperature: float | None = None, output_reserve: int = OUTPUT_RESERVE,
+             max_output_tokens: int | None = None) -> str:
     """Ollama でテキスト生成する。失敗時は LLMError を送出。
 
     think: Ollamaの思考モード。None なら設定値（ollama_think）に従う。
     temperature: 事実の書き写し（校正・議事録・照合）は低め（0.1）、考察は既定（0.3）。
     output_reserve: この呼び出しの出力に見込むトークン数（コンテキスト長の見積もりに使う）。
+    max_output_tokens: 明示した場合のみ、生成するトークン数も制限する。
     """
-    return _generate_ollama(settings, system, user_text, think, temperature, output_reserve)
+    return _generate_ollama(settings, system, user_text, think, temperature, output_reserve, max_output_tokens)
 
 
 def max_ctx(settings: dict) -> int:
@@ -108,10 +112,53 @@ def pop_fallback_notice() -> str:
     return f"メモリ不足のため一部を軽いモデルで処理しました（{msg}）"
 
 
-_ctx_in_use: dict = {}  # モデル名 → このプロセスで使った最大のコンテキスト長
+_ctx_in_use: dict = {}  # モデル名 → ロードしてから使った最大のコンテキスト長
 
 
-def _num_ctx(settings: dict, system: str, user_text: str, output_reserve: int = OUTPUT_RESERVE) -> int:
+def _same_text_weights(source, candidate):
+    """画像部を持たないローカル版。名前だけでなく実ファイルと生成設定を確認する。"""
+    def blobs(info):
+        return re.findall(r"(?im)^FROM [^\r\n]*?(sha256-[a-f0-9]{64})\s*$", info.get("modelfile", ""))
+
+    original = blobs(source)
+    return (len(original) == 2 and blobs(candidate) == original[:1]
+            and source.get("model_info", {}).get("general.architecture") == "gemma4"
+            and source["model_info"] == candidate.get("model_info")
+            and source.get("parameters") == candidate.get("parameters")
+            and candidate.get("renderer") in ("gemma4", "gemma4-large")
+            and candidate.get("parser") == "gemma4"
+            and "vision" in source.get("capabilities", ())
+            and "vision" not in candidate.get("capabilities", ())
+            and not candidate.get("projector_info")
+            and not any(info.get("system") or info.get("messages")
+                        or re.search(r"(?im)^\s*(ADAPTER|SYSTEM|MESSAGE)\s", info.get("modelfile", ""))
+                        for info in (source, candidate)))
+
+
+@lru_cache(maxsize=4)
+def _text_runtime(url, model):
+    """設定モデルと同じ重みのローカル版が既にある場合だけ画像用のGPU領域を省く。"""
+    if url not in ("http://localhost:11434", "http://127.0.0.1:11434"):
+        return model
+    try:
+        with httpx.Client(base_url=url, timeout=3, trust_env=False) as api:
+            tags = api.get("/api/tags").raise_for_status().json()["models"]
+            candidates = [m["name"] for m in tags if re.fullmatch(
+                r"simpletranscriber-(?:exp-)?gemma4-(?:31b-)?text(?:-\d+)?(?::latest)?", m["name"])]
+            if candidates:
+                info = api.post("/api/show", json={"model": model}).raise_for_status().json()
+                for name in candidates:
+                    other = api.post("/api/show", json={"model": name}).raise_for_status().json()
+                    if _same_text_weights(info, other):
+                        logging.info("同一の31Bテキスト重みを画像部なしで使用: %s", name)
+                        return name
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        logging.debug("ローカルのテキスト専用版を確認できないため設定モデルを使用", exc_info=True)
+    return model
+
+
+def _num_ctx(settings: dict, system: str, user_text: str, output_reserve: int = OUTPUT_RESERVE,
+             *, compact: bool = False) -> int:
     """入力長から必要なコンテキスト長を見積もる。上限（ollama_max_ctx）を超える入力は
     呼び出し側で分割する前提（超えると Ollama が先頭を黙って切り捨てる）。
     一度大きいコンテキストで読み込んだら、以後の呼び出しも同じ長さにそろえる
@@ -119,6 +166,12 @@ def _num_ctx(settings: dict, system: str, user_text: str, output_reserve: int = 
     limit = max_ctx(settings)
     need = estimate_tokens(system + user_text) + output_reserve
     ctx = min(16384, limit)  # 下限を揃えて処理ごとのモデル再読み込み（遅い＋メモリ負荷）を避ける
+    if compact and need + 512 <= 12288:
+        ctx = min(12288, limit)
+    elif compact and need > 16384:
+        # 16Kを少し超えた会議で直ちに32K分のKVキャッシュを確保しない。
+        # 同じ会議内では下の最大値を維持し、照合へ進む際の再ロードを防ぐ。
+        ctx = min(limit, ((need + 512 + 4095) // 4096) * 4096)
     while ctx < need and ctx < limit:
         ctx *= 2
     if need > limit:
@@ -130,10 +183,14 @@ def _num_ctx(settings: dict, system: str, user_text: str, output_reserve: int = 
 
 
 def _generate_ollama(settings: dict, system: str, user_text: str, think: bool | None = None,
-                     temperature: float | None = None, output_reserve: int = OUTPUT_RESERVE) -> str:
+                     temperature: float | None = None, output_reserve: int = OUTPUT_RESERVE,
+                     max_output_tokens: int | None = None) -> str:
     llm = settings["llm"]
     url = (llm.get("ollama_url") or "http://localhost:11434").rstrip("/")
     model = llm.get("ollama_model") or "gemma4:31b"
+    # 標準の31B量子化モデルは16GB環境で、他アプリの利用分でVRAMが不足しやすい。
+    # 入力の一括処理量と短い会議の予約領域だけを抑え、全文・生成分・長い会議の上限を保つ。
+    compact = "gemma-4-31b" in model.lower() and "iq3" in model.lower()
     if think is None:
         think = bool(llm.get("ollama_think", False))
     payload = {
@@ -145,13 +202,24 @@ def _generate_ollama(settings: dict, system: str, user_text: str, think: bool | 
         "stream": False,
         "think": think,
         "keep_alive": "10m",
-        "options": {"num_ctx": _num_ctx(settings, system, user_text, output_reserve),
+        "options": {"num_ctx": _num_ctx(settings, system, user_text, output_reserve, compact=compact),
                     "temperature": DEFAULT_TEMPERATURE if temperature is None else float(temperature)},
     }
+    if compact:
+        payload["options"]["num_batch"] = 192
+        if not think and llm.get("prefer_text_runtime", True) and model.startswith("hf.co/unsloth/"):
+            payload["model"] = _text_runtime(url, model)
     if llm.get("ollama_num_gpu") not in (None, ""):
         payload["options"]["num_gpu"] = int(llm["ollama_num_gpu"])
+    if max_output_tokens is not None:
+        payload["options"]["num_predict"] = max_output_tokens
     try:
         resp = httpx.post(f"{url}/api/chat", json=payload, timeout=TIMEOUT)
+        if payload["model"] != model and resp.status_code != 200:
+            # タグの削除・実行環境の非互換時は従来どおりのモデルで再試行。
+            _text_runtime.cache_clear()
+            payload["model"] = model
+            resp = httpx.post(f"{url}/api/chat", json=payload, timeout=TIMEOUT)
         if resp.status_code == 400 and "think" in resp.text:
             # 思考モード非対応のモデル → think指定なしで再試行
             payload.pop("think")
@@ -180,18 +248,29 @@ def _generate_ollama(settings: dict, system: str, user_text: str, think: bool | 
         content = data["message"]["content"]
     except Exception:
         raise LLMError(f"Ollamaの応答を解析できませんでした: {resp.text[:300]}")
+    if data.get("done_reason") == "length":
+        raise LLMError("AIの回答が長さの上限で途切れました。途中までの回答は採用しません。")
+    logging.info("Ollama model=%s ctx=%s 入力=%s 生成=%s 読込=%.2fs 入力処理=%.2fs 生成時間=%.2fs",
+                 data.get("model"), payload["options"]["num_ctx"], data.get("prompt_eval_count"),
+                 data.get("eval_count"), (data.get("load_duration") or 0) / 1e9,
+                 (data.get("prompt_eval_duration") or 0) / 1e9, (data.get("eval_duration") or 0) / 1e9)
     return _strip_thinking(content)
 
 
 def unload_ollama(settings: dict) -> None:
     """Ollamaが保持しているモデルをメモリから降ろす（Whisper用にRAM/VRAMを空ける）"""
+    _text_runtime.cache_clear()
     llm = settings.get("llm", {})
     url = (llm.get("ollama_url") or "http://localhost:11434").rstrip("/")
     try:
         loaded = httpx.get(f"{url}/api/ps", timeout=3).json().get("models", [])
         for m in loaded:
-            httpx.post(f"{url}/api/generate", json={"model": m["name"], "keep_alive": 0}, timeout=30)
+            resp = httpx.post(f"{url}/api/generate", json={"model": m["name"], "keep_alive": 0}, timeout=30)
+            resp.raise_for_status()
+            _ctx_in_use.pop(m["name"], None)
             logging.info(f"Ollamaのモデル {m['name']} をメモリから解放しました")
+        # 自動解放済みの場合も、前の長時間会議の予約量を次の会議へ持ち越さない。
+        _ctx_in_use.pop(llm.get("ollama_model", ""), None)
     except Exception:
         pass
 

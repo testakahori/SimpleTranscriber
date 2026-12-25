@@ -30,7 +30,7 @@ from core import export as export_mod
 from core import search as search_mod
 from core import utterances as U
 from core import job_history, run_control, worker
-from core.pipeline import _finalize_text, _plain_md, _save_job as _write_job, _voice_tag
+from core.pipeline import _finalize_text, _plain_md, _save_job as _write_job, _voice_tag, text_normalizer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
 
@@ -126,6 +126,9 @@ def document_hint(state, filename):
     if status == "unknown":
         return "この文書の生成元を確認できません。現在の本文から作り直すと、更新状況を確認できます。"
     if status == "current":
+        notice = document_status.comparison_notice(state, filename)
+        if notice:
+            return notice
         return "保存済みの本文から作成した文書です。内容を確認してMarkdownをダウンロードできます。"
     return ("保存済みの本文から作成します。作成後も聞き取り違いや決定事項を確認してください。"
             if filename == "議事録.md" else
@@ -339,6 +342,8 @@ def _speaker_rows(job: dict) -> list[list]:
         candidates = {}
     rows = []
     for sp in labels:
+        if sp == "不明":
+            continue  # 未確定の複数の返事は同一人物とは限らない。発言ごとに修正する。
         hint = "・".join(f"{n} {s:.2f}" for n, s in candidates.get(sp, [])[:3])
         rows.append([sp, "", hint])
     return rows or [["", "", ""]]
@@ -402,6 +407,8 @@ def _item_views(job: dict | None, idx: int | None):
     flags = []
     if U.needs_review(u):
         flags.append("🔎 要確認")
+    if u.get("speaker_inferred"):
+        flags.append("話者は短い応答の声から推定")
     if u.get("human"):
         flags.append("✍️ 手修正済み")
     elif u.get("proofread"):
@@ -528,6 +535,7 @@ def save_item(state, opened, speaker, text, advance):
         if err:
             raise gr.Error(f"{speaker}: {err}")
         u["speaker"] = speaker
+        u.pop("speaker_inferred", None)
         changed.append("話者")
     if changed:
         job.pop("_dirty", None)
@@ -821,9 +829,12 @@ def run_batch(files, model_name, speed, language, num_speakers, noise, eq_on, fi
     lines = [f"### 処理結果（{len(jobs)}/{n} 件成功）"]
     for job in jobs:
         stats = U.speaker_stats(job["utterances"])
-        speakers = "、".join(s[0] for s in stats) or "話者分離なし"
+        speakers = "、".join(s[0] for s in stats if s[0] != "不明") or "話者分離なし"
         lines.append(f"✅ **{job['source']}** → `output/{Path(job['job_dir']).name}/`  \n"
                      f"　発言 {len(job['utterances'])} 件 ／ 話者: {speakers}")
+        pending = sum(count for label, _, count in stats if label == "不明")
+        if pending:
+            lines.append(f"　話者未確定の発言が{pending}件あります。「次の要確認へ」で個別に確認できます。")
         if job.get("matched"):
             lines.append("　🔊 声紋で自動認識: " + "、".join(
                 f"{k}（一致度{v:.2f}）" for k, v in job["matched"].items()))
@@ -834,9 +845,12 @@ def run_batch(files, model_name, speed, language, num_speakers, noise, eq_on, fi
             lines.append(f"　🧹 無音・雑音区間の誤認識と思われる {dropped} 箇所を除外しました")
         refilled = job.get("stats", {}).get("asr_refilled_sec", 0)
         missing = job.get("stats", {}).get("asr_missing_sec", 0)
+        rechecked = job.get("stats", {}).get("asr_rechecked", 0)
+        if rechecked:
+            revised = job["stats"]["asr_revised"]
+            lines.append(f"　認識の確信度が低い {rechecked} 区間を聞き直し、{revised} 区間で再認識結果を採用しました。")
         if job.get("speaker_refined"):
-            lines.append(f"　🧭 登録済みの声紋で {job['speaker_refined']} 区間の話者を別の人に付け替えました"
-                         "（声の似た人が1人にまとめられていた所）")
+            lines.append(f"　🧭 声紋照合で {job['speaker_refined']} 区間の話者を見直しました")
         if refilled:
             lines.append(f"　🩹 文字起こしが抜けていた所（計{refilled:.0f}秒）を自動でやり直して補いました")
         if missing >= 10:
@@ -911,10 +925,10 @@ def rediarize_job(state, num_speakers, progress=gr.Progress()):
     _save_job(job, "話者識別のやり直し")
     stats = U.speaker_stats(utts)
     refined = int((matched or {}).pop("_refined", 0) or 0)
-    msg = (f"✅ 話者識別をやり直しました: {len(stats)}名 ／ 発言 {len(utts)} 件"
-           + (f"\n\n🔊 声紋で自動認識: " + "、".join(f"{k}（{v:.2f}）" for k, v in matched.items())
+    msg = (f"✅ 話者識別をやり直しました: {sum(sp != '不明' for sp, _, _ in stats)}名 ／ 発言 {len(utts)} 件"
+           + ("\n\n🔊 声紋で自動認識: " + "、".join(f"{k}（{v:.2f}）" for k, v in matched.items())
               if matched else "")
-           + (f"\n\n🧭 登録済みの声紋で {refined} 区間の話者を別の人に付け替えました" if refined else "")
+           + (f"\n\n🧭 声紋照合で {refined} 区間の話者を見直しました" if refined else "")
            + "\n\nAI校正・手修正した本文は保持しました。修正済みの発言内で複数の声がある場合は、長く話した人を割り当てています。"
              "議事録に反映するには「議事録」タブの作成ボタンを押してください。")
     return (msg, job) + _job_views(job, item=0)
@@ -930,8 +944,7 @@ def reflow_job(state):
         return (checkpoints.READ_ONLY_NOTICE, state) + none
     job = copy.deepcopy(state)
     people_list = people.load_people()
-    edited = U.count_edited(job["utterances"], lambda t: U.fix_ichi(
-        glossary.apply_corrections(people.apply_aliases(t, people_list))))
+    edited = U.count_edited(job["utterances"], text_normalizer(people_list))
     if edited and not job.get("_reflow_confirm"):
         job["_reflow_confirm"] = True
         return (f"⚠️ この結果は {edited} 件の発言がAI校正または手修正されています。"
@@ -945,6 +958,8 @@ def reflow_job(state):
     before = len(U.sentence_rows(job["utterances"]))
     utts = U.reflow(job["utterances"], threshold)
     _finalize_text(utts, people_list)
+    from core import meeting_terms
+    meeting_terms.correct(utts, people_list)
     job["utterances"] = utts
     _save_job(job, "文の区切りの整形")
     msg = (f"✅ 文の区切り・句読点を整え直しました（{before} 行 → {len(U.sentence_rows(utts))} 行）"
@@ -1004,8 +1019,7 @@ def proofread_job(state, redo, scope="all", progress=gr.Progress()):
     settings = config.load_settings()
     people_list = people.load_people()
 
-    def norm(t):
-        return U.fix_ichi(glossary.apply_corrections(people.apply_aliases(t, people_list)))
+    norm = text_normalizer(people_list)
 
     def skip(u):
         # 校正済み・手修正済み（本文が音声認識の結果と違う＝以前の版で手で直した分も含む）は触らない
@@ -1039,7 +1053,8 @@ def proofread_job(state, redo, scope="all", progress=gr.Progress()):
     _save_job(job, "AI校正", backup=first_save)
     pending = sum(bool(u.get("proofread_pending")) for u in job["utterances"])
     if pending:
-        msg += f"\n\n⚠️ {pending}発言はAIの回答が欠落・不適切だったため元の文章を保持しました。再度「AI校正」を押すと再試行します。"
+        msg += (f"\n\n⚠️ {pending}発言はAIの回答が欠落・不適切だったため保留しました。"
+                "AIの回答は採用せず、文脈で判定できる用語だけ赤字で補正しています。再度「AI校正」を押すと再試行します。")
     notice = llm.pop_fallback_notice()
     if notice:
         msg += f"\n\n⚠️ {notice}"
@@ -1079,9 +1094,16 @@ def _make_doc(state, kind: str, progress, verify=None):
             # 各項目を根拠の発言と突き合わせて直す。照合に失敗しても下書きは保存する
             try:
                 progress(0.65, desc="文字起こしと照合中...")
+                peer = document_status.companion(Path(job["job_dir"]), filename, source)
                 md, report = minutes.verify_document(
                     settings, source["transcript"], md, memo=job.get("memo", ""),
+                    companion=peer,
                     progress_cb=lambda f, d: progress(0.65 + 0.3 * f, desc=d))
+                if peer:
+                    report["companion_hash"] = document_status.digest(peer)
+                if kind == "minutes":
+                    report["uncited_followups"] = minutes.uncited_followups(
+                        source["transcript"], md, job.get("memo", ""))
                 verify_note = "🔎 " + minutes.verify_summary(report)
                 report["enabled"] = True
             except Exception as e:
@@ -1563,10 +1585,10 @@ def build_ui():
                                     file_count="multiple", file_types=FILE_TYPES, type="filepath",
                                 )
                                 speed_radio = gr.Radio(
-                                    [("精度優先", "accurate"), ("バランス", "balanced"), ("高速", "fast")],
+                                    transcriber.SPEED_CHOICES,
                                     value=settings["whisper"].get("speed", "accurate"),
                                     label="文字起こしの速さ",
-                                    info="迷ったら精度優先。高速は発言の取りこぼしが増える場合があります。")
+                                    info="精度重視なら「精度優先」。長い会議には「高速＋再認識」で不確かな区間だけ聞き直します。高速の2方式では発言が抜ける場合があります。")
                                 start_btn = gr.Button("文字起こしを開始", variant="primary", size="lg", interactive=False)
                                 gr.Markdown("複数ファイルは順に処理します。結果はこのPCに自動保存されます。",
                                             elem_classes="st-help")
@@ -1587,10 +1609,11 @@ def build_ui():
                                         transcriber.DECODING_CHOICES,
                                         value=settings["whisper"].get("decoding", "stable"),
                                         label="認識方式",
-                                        info="通常は推奨方式。人名・用語の表記が崩れる場合は従来方式も試せます。高速では使いません。")
+                                        interactive=settings["whisper"].get("speed") not in transcriber.BATCHED_SPEEDS,
+                                        info="精度優先・バランスに適用します。人名・用語の表記が崩れる場合は従来方式も試せます。")
                                     silence_guard_cb = gr.Checkbox(
                                         value=settings["whisper"].get("silence_guard", True),
-                                        interactive=settings["whisper"].get("speed", "accurate") != "fast",
+                                        interactive=settings["whisper"].get("speed") not in transcriber.BATCHED_SPEEDS,
                                         label="無音付近の誤認識を除外（内部スキップ）",
                                         info="雑音で処理が進まない場合はOFFを試してください。OFFでは誤った文が残る場合があります。")
                                     lang_dd = gr.Dropdown(
@@ -1920,7 +1943,9 @@ def build_ui():
                            minutes_hint, insights_hint, review_jump_btn, split_btn]
         feedback_outputs = [edit_status, assign_status, proofread_status, restore_status,
                             minutes_status, insights_status, item_status, replace_status, split_status]
-        clear_feedback = lambda: tuple("" for _ in feedback_outputs)
+        def clear_feedback():
+            return tuple("" for _ in feedback_outputs)
+
         job_state.change(fn=workflow_controls, inputs=job_state, outputs=control_outputs,
                          queue=False, show_progress="hidden", show_progress_on=[])
         edit_table.input(fn=lambda state: mark_unsaved(state, "text"), inputs=job_state,
@@ -1964,8 +1989,10 @@ def build_ui():
         ).then(fn=lambda: ("",) + clear_feedback(), outputs=[pause_status] + feedback_outputs,
                queue=False, show_progress="hidden", show_progress_on=[])
 
-        speed_radio.change(fn=lambda speed: gr.update(interactive=speed != "fast"),
+        speed_radio.change(fn=lambda speed: gr.update(interactive=speed not in transcriber.BATCHED_SPEEDS),
                            inputs=speed_radio, outputs=silence_guard_cb, queue=False)
+        speed_radio.change(fn=lambda speed: gr.update(interactive=speed not in transcriber.BATCHED_SPEEDS),
+                           inputs=speed_radio, outputs=decoding_radio, queue=False)
 
         history_dd.input(fn=open_job, inputs=[history_dd, job_state],
                          outputs=[result_md, job_state] + view_outputs, concurrency_id="asr").success(

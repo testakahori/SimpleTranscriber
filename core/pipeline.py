@@ -4,13 +4,16 @@ GPUを使う処理は core.worker から別プロセスで呼ばれる（終わ�
 このモジュールは gradio を読み込まない（別プロセスの起動を軽くするため）。
 """
 import copy
+import hashlib
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import perf_counter
 
 from . import audio, checkpoints, config, diarization, glossary, output, people, punctuate, run_control, transcriber
-from . import utterances as U
+from . import audio_review, meeting_terms, text_fidelity, utterances as U
 
 
 def _meeting_date_from_name(name: str) -> str:
@@ -54,15 +57,60 @@ def _plain_md(job: dict) -> str:
                        job.get("meta_line", ""), plain=True)
 
 
+def text_normalizer(people_list: list):
+    names = people.alias_map(people_list)
+    correct = glossary.correction_filter()
+    return lambda text: U.fix_ichi(correct(people.normalize_names(text, names)))
+
+
 def _finalize_text(utts: list[dict], people_list: list) -> None:
     """人名の別名・用語の直し・「ー」→「一」を発話テキストに反映する"""
+    normalize = text_normalizer(people_list)
     for u in utts:
-        u["marked"] = U.fix_ichi(glossary.apply_corrections(people.apply_aliases(u["marked"], people_list)))
-        u["text"] = U.strip_marks(u["marked"])
+        # 赤字の境界が用語の途中にあっても、語全体で照合する。
+        original = U.strip_marks(u["marked"])
+        u["text"] = normalize(original)
+        if u["text"] != original:
+            u["marked"] = text_fidelity.mark_corrections(u["marked"], u["text"])
 
 
 def _voice_tag(job_dir) -> str:
     return f"job:{Path(job_dir).name}"
+
+
+_VOICE_CACHE = ".voice_learning.json"
+
+
+def _voice_signature(job):
+    """学習に使う音声と話者・時刻だけを比較する。漢字の校正では学習し直さない。"""
+    path = Path(job["audio_path"])
+    info = path.stat()
+    layout = [(u.get("speaker"), float(u["start"]), float(u["end"]),
+               [(float(w["start"]), float(w["end"])) for w in u.get("words") or []]) for u in job["utterances"]]
+    data = json.dumps([path.name, info.st_size, info.st_mtime_ns, layout], ensure_ascii=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _record_learning(job, learned):
+    if learned and job.get("audio_path"):
+        try:
+            output.save_json(Path(job["job_dir"]), _VOICE_CACHE,
+                             {"signature": _voice_signature(job), "learned": learned})
+        except OSError:
+            logging.warning("声紋の学習記録を保存できませんでした", exc_info=True)
+
+
+def _already_learned(job):
+    try:
+        saved = output.load_json(Path(job["job_dir"]), _VOICE_CACHE, {})
+        if not saved.get("learned") or saved.get("signature") != _voice_signature(job):
+            return False
+        # 手動削除・古い会議の自動整理で声紋が消えていれば再度学習する。
+        tag = _voice_tag(job["job_dir"])
+        return all(diarization._load_profile(diarization._profile_path(name))[1].count(tag) == n
+                   for name, n in saved["learned"].items())
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, EOFError):
+        return False
 
 
 def learn_voices(job: dict, progress=None) -> str:
@@ -72,6 +120,8 @@ def learn_voices(job: dict, progress=None) -> str:
             or not Path(job["audio_path"]).exists():
         return ""
     if not any(diarization.is_named(u.get("speaker", "")) for u in job.get("utterances", [])):
+        return ""
+    if _already_learned(job):
         return ""
     wav = None
     try:
@@ -85,6 +135,7 @@ def learn_voices(job: dict, progress=None) -> str:
             Path(wav).unlink(missing_ok=True)
     if not learned:
         return ""
+    _record_learning(job, learned)
     return "🔊 この会議の声で声紋を学習しました（" + "、".join(learned) + "）。次回から自動で名前が付きます。"
 
 
@@ -130,10 +181,13 @@ def resume_job(job_dir: str, paths: list[str], opts: dict, settings: dict, progr
 
 
 def _run_transcription(job_dir, path, opts, settings, sub, resume=None, pause_file=None):
+    started = perf_counter()
     name = resume["source"] if resume else Path(path).name
     temporary = set()
     checkpoint = None
-    pause = lambda: run_control.check(pause_file)
+    def pause():
+        run_control.check(pause_file)
+
     try:
         people_list = people.load_people()
         if resume and resume.get("resume_audio"):
@@ -168,24 +222,44 @@ def _run_transcription(job_dir, path, opts, settings, sub, resume=None, pause_fi
         checkpoint({**(resume or dict(phase="prepared", segments=[], processed_sec=0)), "interrupted": False, "paused": False})
         pause()
         preview_path = job_dir / "audio.m4a"
-        preview = str(preview_path) if preview_path.exists() else audio.make_preview_audio(path or wav, str(preview_path))
-        pause()
+        preview = str(preview_path) if preview_path.exists() else None
+        prepared = perf_counter()
         if resume and resume["phase"] == "postprocess":
+            preview = preview or audio.make_preview_audio(path or wav, str(preview_path))
+            pause()
             # 旧形式には認識統計がないため、分かる範囲だけ復元する。
             result = {**dict(model=opts["model"], speed=opts["speed"], decoding=opts["decoding"],
                             silence_guard=opts["silence_guard"], device="以前の処理", duration=duration),
                       **resume.get("asr_result", {}), "segments": copy.deepcopy(resume["segments"])}
         else:
             sub(0.05, "保存位置から文字起こしを再開中..." if resume else "文字起こし中...")
-            result = transcriber.transcribe(
-                asr_wav, model_name=opts["model"], language=opts["language"], **hints,
-                duration=duration, speed=opts["speed"], decoding=opts["decoding"], silence_guard=opts["silence_guard"],
-                progress_cb=lambda f, desc=None: sub(0.05 + 0.75 * f, desc or f"文字起こし中... {int(f * 100)}%"),
-                checkpoint_cb=checkpoint, resume=resume, pause_cb=pause,
-            )
+            preload = (duration >= 120 and opts["diarize"] and settings.get("diarization", {}).get("hf_token")
+                       and diarization.available() and diarization.pyannote_available())
+
+            def progress(f, desc=None):
+                nonlocal preload
+                sub(0.05 + 0.75 * f, desc or f"文字起こし中... {int(f * 100)}%")
+                # Whisperの初期化が済んだ後だけ並行して読む。短い残り区間や再開の終盤では不要。
+                if preload and 0 < f < .8:
+                    preload = False
+                    executor.submit(diarization.prepare_imports, settings["diarization"]["hf_token"])
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                # 再生用AACは認識に使わない。元音声の削除や中断処理の前に必ず終了を待つ。
+                encoding = None if preview else executor.submit(audio.make_preview_audio, path or wav, str(preview_path))
+                result = transcriber.transcribe(
+                    asr_wav, model_name=opts["model"], language=opts["language"], **hints,
+                    duration=duration, speed=opts["speed"], decoding=opts["decoding"], silence_guard=opts["silence_guard"],
+                    progress_cb=progress, checkpoint_cb=checkpoint, resume=resume, pause_cb=pause,
+                )
+                if encoding:
+                    preview = encoding.result()
         checkpoint({"phase": "postprocess", "segments": copy.deepcopy(result["segments"]),
                     "processed_sec": duration, "asr_result": {k: v for k, v in result.items() if k != "segments"}})
+        decoded = perf_counter()
         job = _finish_transcription(job_dir, name, wav, preview, duration, result, opts, settings, people_list, sub, pause)
+        logging.info("文字起こし工程 再開=%s 音声準備=%.2fs モデル初期化・認識・途中保存=%.2fs 後処理・保存=%.2fs",
+                     bool(resume), prepared - started, decoded - prepared, perf_counter() - decoded)
     except run_control.PauseRequested:
         checkpoint.pause()
         sub(1.0, "途中保存を完了し、一時停止しました")
@@ -215,6 +289,8 @@ def _finish_transcription(job_dir, name, wav, preview, duration, result, opts, s
     pause()
 
     word_speakers, cluster_embeddings, matched = {}, {}, {}
+    tracks = []
+    start_diarization = perf_counter()
     if opts["diarize"] and diarization.available():
         sub(0.82, "話者を識別中（声紋照合）...")
         dia = settings.get("diarization", {})
@@ -223,15 +299,33 @@ def _finish_transcription(job_dir, name, wav, preview, duration, result, opts, s
             num_speakers=int(opts["num_speakers"] or 0),
             max_speakers=int(dia.get("max_speakers", 12)), hf_token=dia.get("hf_token", ""),
             match_similarity=float(dia.get("match_similarity", 0.55)),
+            review_tracks=tracks,
         )
+    end_diarization = perf_counter()
     pause()
 
     threshold = settings.get("postprocess", {}).get("red_threshold", 0.5)
     utts = U.build_utterances(result["segments"], word_speakers, threshold)
+    try:
+        diarization.resolve_uncertain(wav, utts, cluster_embeddings, threshold)
+    except Exception:
+        logging.warning("未確定の応答の再照合を省略しました", exc_info=True)
+    dates = recovered = 0
+    model = transcriber.resident_model(result.get("model"))
+    if model is not None and result.get("speed") in ("accurate", "hybrid") and result.get("language") == "ja":
+        try:
+            utts, dates, recovered = audio_review.review(wav, utts, tracks, model, threshold, pause)
+        except run_control.PauseRequested:
+            raise
+        except Exception:
+            logging.warning("日付・発言の重なりの再照合を省略しました", exc_info=True)
+    logging.info("後処理の内訳 話者分離=%.2fs 発言の整形・音声再照合=%.2fs 日付補正=%d 応答補完=%d",
+                 end_diarization - start_diarization, perf_counter() - end_diarization, dates, recovered)
     fillers = 0
     if opts.get("fillers", True):
         utts, fillers = U.remove_fillers(utts, threshold)
     _finalize_text(utts, people_list)
+    corrected = meeting_terms.correct(utts, people_list)
     pause()
 
     # 声紋DBとはっきり一致した人は、この会議の声もすぐ学習する（あいまいな一致は、
@@ -243,10 +337,11 @@ def _finish_transcription(job_dir, name, wav, preview, duration, result, opts, s
     thr = float(dia.get("match_similarity", 0.55))
     sure = {n for n in matched if n in overall and n in cluster_embeddings
             and float(overall[n] @ cluster_embeddings[n]) >= thr}
+    learned = {}
     if sure and dia.get("auto_learn", True):
         sub(0.97, "声紋を学習中...")
         try:
-            diarization.learn_from_utterances(wav, utts, _voice_tag(job_dir), only=sure)
+            learned = diarization.learn_from_utterances(wav, utts, _voice_tag(job_dir), only=sure)
         except Exception as e:
             logging.warning(f"声紋の学習に失敗: {e}")
 
@@ -255,8 +350,12 @@ def _finish_transcription(job_dir, name, wav, preview, duration, result, opts, s
     decoding_label = dict((v, k) for k, v in transcriber.DECODING_CHOICES).get(result.get("decoding"))
     if decoding_label:
         meta_line += f" ／ 認識方式: {decoding_label}"
+    if corrected:
+        meta_line += f" ／ 文脈による用語補正: {corrected}箇所（赤字）"
+    if dates or recovered:
+        meta_line += f" ／ 音声再照合: 日付{dates}件、応答補完{recovered}件（赤字）"
     silence_guard = result.get("silence_guard")
-    if result.get("speed") == "fast":
+    if result.get("speed") in transcriber.BATCHED_SPEEDS:
         meta_line += " ／ 内部スキップ: 対象外（高速モード）"
     elif silence_guard is not None:
         meta_line += f" ／ 内部スキップ: {'ON' if silence_guard else 'OFF'}"
@@ -276,18 +375,26 @@ def _finish_transcription(job_dir, name, wav, preview, duration, result, opts, s
         "matched": matched,
         "stats": {
             "whisper_model": result.get("model"),
+            "asr_speed": result.get("speed"),
             "asr_decoding": result.get("decoding"),
             "asr_silence_guard": silence_guard,
             "device": result.get("device"),
             "hallucinations_dropped": result.get("dropped", 0),
             "asr_refilled_sec": result.get("refilled_sec", 0.0),
             "asr_missing_sec": result.get("missing_sec", 0.0),
+            "asr_rechecked": result.get("rechecked", 0),
+            "asr_term_corrections": corrected,
+            "reviewed_dates": dates,
+            "recovered_replies": recovered,
+            "asr_revised": result.get("revised", 0),
             "fillers_removed": fillers,
             "elapsed_sec": round(result.get("elapsed", 0), 1),
         },
     }
     pause()
     _save_job(job)
+    if learned and all(not diarization.is_named(u["speaker"]) or u["speaker"] in learned for u in utts):
+        _record_learning(job, learned)
     sub(1.0, "文字起こし完了")
     return job
 
