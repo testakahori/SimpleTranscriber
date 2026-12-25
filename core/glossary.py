@@ -1,5 +1,6 @@
 """用語辞書と修正学習（使うほど賢くなる仕組み）"""
 import difflib
+import re
 
 import yaml
 
@@ -124,13 +125,17 @@ def remember_context(before: str, after: str) -> bool:
     return True
 
 
-def context_hints(text: str, limit: int = 12, max_chars: int = 2000) -> str:
+def context_hints(text: str, limit: int = 12, max_chars: int = 2000, *, examples=None) -> str:
     """現在の校正区間に近い例だけを渡す。辞書の正解を文脈なしで押し付けない。"""
+    if examples is None:
+        examples = load_context_examples()
+    if not examples:
+        return ""
     def bigrams(s):
         return {s[i:i + 2] for i in range(len(s) - 1) if not _PUNCT_CHARS & set(s[i:i + 2])}
     target = bigrams(text)
     scored = []
-    for e in load_context_examples():
+    for e in examples:
         before, after = e["before"].strip(), e["after"].strip()
         if not before or not after or max(len(before), len(after)) > 300:
             continue
@@ -166,14 +171,25 @@ def learn_pair(wrong: str, right: str, promote: bool = False) -> bool:
     return True
 
 
-def apply_corrections(text: str) -> str:
-    """出現回数が閾値以上の学習済み修正を適用する"""
+def correction_filter():
+    """辞書を一度だけ読み、長い語から一括置換する。競合する候補と連鎖置換は避ける。"""
+    candidates = {}
     for c in load_corrections():
         if int(c.get("count", 0)) >= PROMOTE_COUNT:
             wrong, right = c.get("wrong"), c.get("right")
-            if _learnable(wrong, right):  # 以前の版で覚えた句読点の直し等は使わない
-                text = text.replace(wrong, right)
-    return text
+            if _learnable(wrong, right):
+                candidates.setdefault(wrong, set()).add(right)
+    pairs = {w: next(iter(opts)) for w, opts in candidates.items() if len(opts) == 1}
+    if not pairs:
+        return lambda text: text
+    # 「見積→見積書」で既に正しい「見積書」を「見積書書」にしない。
+    protected = {r for w, r in pairs.items() if w in r}
+    pattern = re.compile("|".join(re.escape(w) for w in sorted(pairs.keys() | protected, key=len, reverse=True)))
+    return lambda text: pattern.sub(lambda m: pairs.get(m.group(), m.group()), text)
+
+
+def apply_corrections(text: str) -> str:
+    return correction_filter()(text)
 
 
 def build_initial_prompt(people_terms: list[str]) -> str:

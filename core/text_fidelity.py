@@ -2,8 +2,8 @@
 import difflib
 import re
 import unicodedata
-from collections import Counter
 
+from .people import name_matches
 from .utterances import RED_OPEN, RED_CLOSE, RED_RE, strip_marks
 
 
@@ -21,16 +21,13 @@ def name_map(people, speakers=()):
 
 
 def names_in(text, names):
-    if not names:
-        return set()
-    pattern = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
-    return {names[m.group()] for m in re.finditer(pattern, text)}
+    return {names[m.group()] for m in name_matches(strip_marks(text), names)}
 
 
 def correction_changes_facts(old, new, names):
     """数字と既知の人物を校正で入れ替えない。登録済み別名の正規化は許可する。"""
     def numbers(t):
-        return Counter(re.findall(r"\d+(?:[.,:/]\d+)*", unicodedata.normalize("NFKC", t)))
+        return re.findall(r"\d+(?:[.,:/]\d+)*", unicodedata.normalize("NFKC", t))
     if numbers(old) != numbers(new):
         return True
     if names_in(old, names) != names_in(new, names):

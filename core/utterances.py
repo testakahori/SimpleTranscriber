@@ -9,7 +9,7 @@
 import html
 import re
 
-from .punctuate import glue_word_heads
+from .punctuate import embedded_reply, glue_word_heads
 
 RED_OPEN = '<span style="color:red">'
 RED_CLOSE = "</span>"
@@ -68,6 +68,83 @@ def parse_time(value) -> float:
 # 発話の構築
 # =====================================================================
 
+_REPLIES = frozenset((
+    "はい", "いいえ", "いえ", "うん", "ええ", "そうです", "そうですね", "そうですよね",
+    "そうそう", "そうなんです", "そうなんですね", "そうか", "なるほど", "了解", "了解です",
+    "分かりました", "わかりました", "承知しました", "大丈夫です", "お願いします",
+    "かしこまりました", "そうなんですよ",
+))
+_RESPONSE = re.compile("(?:" + "|".join(sorted(_REPLIES)) + ")+")
+_REPLY_PREFIXES = {s[:i] for s in _REPLIES for i in range(1, len(s) + 1)}
+_TURN_END = re.compile(r"(?:[。？！?!、，,]|です|ます|ですかね?|ますかね?|でしょうか|ですね|だよね|よね|してね|ました|ません|ください)$")
+
+
+def response_spans(words):
+    """音節に割れた返事を含む [開始, 終了) を列挙。語中の「は｜い」等は区切らない。"""
+    i = 0
+    while i < len(words):
+        text, stop = "", i
+        for j in range(i, min(i + 7, len(words))):
+            w = words[j]
+            if j > i and w["start"] - words[j - 1]["end"] > 0.36:
+                break
+            text += w["word"].strip().rstrip(SPLIT_PUNCT)
+            if text not in _REPLY_PREFIXES:
+                break
+            if text in _REPLIES:
+                stop = j + 1
+            if w["word"].rstrip().endswith(tuple(SPLIT_PUNCT)):
+                break
+        if stop == i:
+            i += 1
+            continue
+        a, b = words[i]["start"], words[stop - 1]["end"]
+        before = "".join(w["word"] for w in words[max(0, i - 4):i]).rstrip()
+        if stop < len(words) and embedded_reply(before, "".join(w["word"] for w in words[i:stop + 2])):
+            i = stop
+            continue
+        left = i == 0 or a - words[i - 1]["end"] >= .22 or _TURN_END.search(before)
+        right = (stop == len(words) or words[stop]["start"] - b >= .22
+                 or words[stop - 1]["word"].rstrip().endswith(tuple(SPLIT_PUNCT)))
+        # 質問直後の「はい」は後続の説明に時間を取られ、数十msに縮むことがある。
+        compressed = (left and words[i]["word"].strip().rstrip(SPLIT_PUNCT) == "はい"
+                      and stop < len(words) and words[stop]["start"] - b <= .2)
+        # 「話も｜はいはい｜それは」のように両端に句読点も間もない場合。
+        # 人が入れ替わることもあるため、それぞれの区間は別に返す。
+        repeated = (stop == i + 1 and words[i]["word"].strip().rstrip(SPLIT_PUNCT) == "はい"
+                    and ((stop < len(words) and words[stop]["start"] - b <= .12
+                          and words[stop]["word"].strip().rstrip(SPLIT_PUNCT) == "はい")
+                         or (i and a - words[i - 1]["end"] <= .12
+                             and words[i - 1]["word"].strip().rstrip(SPLIT_PUNCT) == "はい")))
+        if (text.startswith("そうそう") and stop < len(words) and before.endswith(("ですか", "ますか"))
+                and words[stop]["word"].startswith("そう")):
+            repeated = True
+        squeezed = stop == i + 1 and text == "そうですね" and right and b - a >= .04
+        if ((.12 <= b - a <= 1.6 or compressed and .02 <= b - a < .12 or squeezed and b - a < .12)
+                and (left or right or repeated)
+                and (left or words[i]["word"].strip() != "は")
+                and (right or not words[stop]["word"].lstrip().startswith(("っ", "る", "り", "れ", "たん")))):
+            yield i, stop
+        i = stop
+
+
+def _independent_turn(words, start, end):
+    """前後の切れ目が明確な短い発言と、質問直後の返事を平滑化で消さない。"""
+    if words[end]["end"] - words[start]["start"] < 0.12:
+        return False
+    def boundary(i):
+        if i == 0 or i == len(words):
+            return True
+        return (words[i]["start"] - words[i - 1]["end"] >= PHRASE_GAP
+                or words[i - 1]["word"].rstrip().endswith(tuple(SENTENCE_END)))
+
+    if boundary(start) and boundary(end + 1):
+        return True
+    response = "".join(w["word"] for w in words[start:end + 1]).strip(" 、。？！?!，,")
+    return bool(_RESPONSE.fullmatch(response)
+                and (boundary(start) or boundary(end + 1) or words[end]["word"].endswith("、")))
+
+
 def _smooth_word_speakers(words: list[dict], labels: list[str]) -> list[str]:
     """1〜2語だけ・0.6秒未満で話者が入れ替わるチラつきを前後に吸収する"""
     labels = list(labels)
@@ -78,13 +155,13 @@ def _smooth_word_speakers(words: list[dict], labels: list[str]) -> list[str]:
         while j + 1 < n and labels[j + 1] == labels[i]:
             j += 1
         dur = words[j]["end"] - words[i]["start"]
-        if (j - i + 1) <= 2 and dur < 0.6:
+        if (j - i + 1) <= 2 and dur < 0.6 and not _independent_turn(words, i, j):
             prev_l = labels[i - 1] if i > 0 else None
             next_l = labels[j + 1] if j + 1 < n else None
             fill = prev_l or next_l
             if prev_l and next_l and prev_l != next_l:
                 fill = prev_l
-            if fill:
+            if fill and "不明" not in (prev_l, labels[i], next_l):
                 for k in range(i, j + 1):
                     labels[k] = fill
         i = j + 1
@@ -107,7 +184,8 @@ def _snap_segment_edges(words: list[dict], labels: list[str]) -> list[str]:
             span = [words[i] for i in idx[:k]]
             dur = max(w["end"] for w in span) - min(w["start"] for w in span)
             body = labels[idx[k]]
-            if dur < 0.8 and sum(1 for l in labels if l == body) >= n * 0.6:
+            if (dur < 0.8 and not _independent_turn(words, min(idx[:k]), max(idx[:k]))
+                    and labels.count(body) >= n * 0.6):
                 for i in idx[:k]:
                     labels[i] = body
     return labels
@@ -127,7 +205,8 @@ def _vote_phrase_speakers(words: list[dict], labels: list[str]) -> list[str]:
     for i in range(n):
         last = i == n - 1
         if not last:
-            ends = words[i]["word"].rstrip()[-1:] in SPLIT_PUNCT
+            ends = (words[i]["word"].rstrip()[-1:] in SPLIT_PUNCT
+                    or (labels[i] == "不明") != (labels[i + 1] == "不明"))
             if not ends and words[i + 1]["start"] - words[i]["end"] < PHRASE_GAP:
                 continue
         span = range(start, i + 1)
@@ -146,7 +225,7 @@ def _vote_phrase_speakers(words: list[dict], labels: list[str]) -> list[str]:
             dur[labels[a]] = dur.get(labels[a], 0.0) + d
         major = max(dur, key=dur.get)
         for a, b, d in runs:
-            if labels[a] != major and d < KEEP_MINOR_RUN_SEC:
+            if labels[a] != major and d < KEEP_MINOR_RUN_SEC and not _independent_turn(words, a, b):
                 for k in range(a, b + 1):
                     labels[k] = major
     return labels
@@ -165,7 +244,7 @@ def fix_ichi(text: str) -> str:
 def _marked_text(words: list[dict], threshold: float) -> str:
     parts, in_red = [], False
     for w in words:
-        low = w.get("prob", 1.0) < threshold
+        low = w.get("prob", 1.0) < threshold or bool(w.get("recovered") or w.get("original_word"))
         if low and not in_red:
             parts.append(RED_OPEN)
             in_red = True
@@ -193,11 +272,76 @@ def _finish(utt: dict, threshold: float) -> dict:
     return utt
 
 
+def _split_uncertain_replies(words, labels, original, spans):
+    """声の割当てが一人に潰れた短いやりとりを分ける。返答者の名前は推測しない。"""
+    if len(set(original) - {"", "不明"}) < 2:
+        return
+
+    def phrase(a, b):
+        return "".join(w["word"] for w in words[a:b]).strip()
+
+    def gap(k):
+        return words[k]["start"] - words[k - 1]["end"] if k < len(words) else float("inf")
+
+    def separate(a, b, check_until):
+        if (a and labels[a] and words[b - 1]["end"] - words[a]["start"] <= 1.8
+                and all(labels[k] == original[k] == labels[a] for k in range(a - 1, check_until))):
+            labels[a:b] = ["不明"] * (b - a)
+
+    for i, j in spans:
+        if not i or labels[i - 1] != labels[i]:
+            continue
+        head = phrase(i, j).rstrip(SPLIT_PUNCT)
+        if head not in ("はい", "そうなんですね"):
+            continue
+        before = phrase(max(0, i - 18), i)
+        # 「入ってないです。／入ってない。／はい。」のような短い復唱。
+        # 最初の発言と「はい」は同じ話者のまま、間の復唱だけを分ける。
+        if head == "はい" and gap(i) <= .2 and gap(j) >= .5 and before.endswith("。"):
+            prior, _, echo = before[:-1].rpartition("。")
+            if (4 <= len(echo) <= 10 and echo.endswith(("ない", "ません"))
+                    and prior.endswith(echo + "です")):
+                k = i - 1
+                while k > 0 and len(phrase(k, i)) < len(echo) + 1:
+                    k -= 1
+                if phrase(k, i) == echo + "。" and k and gap(k) <= .35:
+                    separate(k, i, j)
+                    continue
+        # 説明・依頼に対する複合応答と、質問の対象をそのまま繰り返す回答。
+        if j == len(words) or gap(j) > .15:
+            continue
+        for k in range(j + 1, min(len(words), j + 8) + 1):
+            if gap(k - 1) > .22 or words[k - 1]["end"] - words[i]["start"] > 1.8:
+                break
+            reply = phrase(j, k).rstrip(SPLIT_PUNCT)
+            if reply in ("分かりました", "わかりました", "承知しました"):
+                # 説明の語尾と重なった「はい」が前の人、後半だけが別人になる場合。
+                # 二人の返答が続く可能性のある間や、後続の説明がある場合はまとめない。
+                if (head == "はい" and gap(j) <= .08 and gap(k) >= .65
+                        and words[k - 1]["end"] - words[i]["start"] <= .85
+                        and before.rstrip(SPLIT_PUNCT).endswith(("ます", "ください"))
+                        and labels[j] != labels[i] and all(labels[t] == labels[j] for t in range(j, k))):
+                    labels[i:k] = ["不明"] * (k - i)
+                    break
+                if ((head == "そうなんですね" and gap(i) >= .15)
+                        or (gap(k) >= .65 and before.rstrip(SPLIT_PUNCT).endswith(
+                            ("ですけど", "ますけど", "ます", "ください", "ですか", "ませんか")))):
+                    separate(i, k, k)
+                break
+            if head != "はい" or gap(k) < .5:
+                continue
+            answer = re.fullmatch(r"(.{2,8})です(?:ね)?", reply)
+            if ((reply == "ありがとうございます" and before.rstrip(SPLIT_PUNCT).endswith("お願いします"))
+                    or (answer and before.rstrip(SPLIT_PUNCT).endswith(answer[1] + "ですか"))):
+                separate(i, k, k)
+                break
+
+
 def build_utterances(segments: list[dict], word_speakers: dict | None,
                      threshold: float = 0.5) -> list[dict]:
     """Whisperセグメント（＋単語ごとの話者）→ 発話リスト"""
     # 全単語を一列に並べる（単語情報の無いセグメントは疑似単語1個にする）
-    flat_words, flat_labels = [], []
+    flat_words, flat_labels, original_labels = [], [], []
     for si, seg in enumerate(segments):
         words = seg.get("words") or [{
             "start": seg["start"], "end": seg["end"], "word": seg.get("text", ""), "prob": 1.0,
@@ -205,7 +349,8 @@ def build_utterances(segments: list[dict], word_speakers: dict | None,
         labels = (word_speakers or {}).get(si) or [""] * len(words)
         if len(labels) != len(words):
             labels = [labels[0]] * len(words)
-        elif word_speakers:
+        if word_speakers:
+            original_labels.extend(lab for w, lab in zip(words, labels) if w.get("word"))
             labels = _snap_segment_edges(words, labels)
         for w, lab in zip(words, labels):
             if not w.get("word"):
@@ -219,6 +364,78 @@ def build_utterances(segments: list[dict], word_speakers: dict | None,
     if word_speakers:
         flat_labels = _smooth_word_speakers(flat_words, flat_labels)
         flat_labels = _vote_phrase_speakers(flat_words, flat_labels)
+        # 文末と返事が同じセグメントに入った場合も、返事の途中で話者を切らない。
+        spans = list(response_spans(flat_words))
+        for start, end in spans:
+            speaker = original_labels[start]
+            if speaker and all(v == speaker for v in original_labels[start:end]):
+                flat_labels[start:end] = [speaker] * (end - start)
+                if speaker == "不明":
+                    # 複数の挨拶が重なっても、直前の一人分の挨拶は独立させる。
+                    k = start
+                    while k and start - k < 9 and flat_words[k - 1]["seg"] == flat_words[start - 1]["seg"]:
+                        k -= 1
+                    if (k < start and len(set(original_labels[k:start])) == 1
+                            and "".join(w["word"] for w in flat_words[k:start]).endswith("お願いいたします")):
+                        flat_labels[k:start] = original_labels[k:start]
+                    continue
+                # 「はい、ございますね」全体が声紋照合済みでも、長い次の文の
+                # 多数決が後半だけを奪うことがある。同じ認識区間の末尾まで保護する。
+                if (flat_words[start]["word"].strip().rstrip(SPLIT_PUNCT) == "はい"
+                        and end < len(flat_words) and flat_words[end]["start"] - flat_words[end - 1]["end"] <= 1.2):
+                    for stop in range(end + 1, min(end + 5, len(flat_words)) + 1):
+                        if flat_words[stop - 1]["seg"] != flat_words[start]["seg"] or original_labels[stop - 1] != speaker:
+                            break
+                        follow = "".join(w["word"] for w in flat_words[end:stop]).rstrip(SPLIT_PUNCT)
+                        if follow in ("ありますね", "ございますね", "できますね", "そうです"):
+                            flat_labels[end:stop] = [speaker] * (stop - end)
+                            break
+                # 「分｜か｜ります、はい」のように語末だけが次の返事の人に
+                # 残っていたら、短く割れた「分かります」全体の声を尊重する。
+                if start and flat_labels[start - 1] != speaker == original_labels[start - 1]:
+                    # 返事と同じ声で連続した短い復唱も切り離さない。
+                    tail = "".join(w["word"] for w in flat_words[max(0, start - 8):start])
+                    match = re.search(r"(?:確かに(?:確かに)?|そうですよね)[、，,]?$", tail)
+                    if match:
+                        k, length = start, 0
+                        while k and length < len(match[0]):
+                            k -= 1
+                            length += len(flat_words[k]["word"])
+                        if (length == len(match[0]) and flat_words[start]["start"] - flat_words[k]["start"] <= 1.2
+                                and flat_words[start]["start"] - flat_words[start - 1]["end"] < .15
+                                and all(v == speaker for v in original_labels[k:start])):
+                            flat_labels[k:start] = [speaker] * (start - k)
+                    # 「〜じゃん／現状は、はい」など、短い話し始めが多数決で前の人に戻った場合。
+                    k = start
+                    while k and original_labels[k - 1] == speaker and flat_words[k - 1]["seg"] == flat_words[start]["seg"]:
+                        k -= 1
+                    if (k and 2 <= start - k <= 5 and original_labels[k - 1] != speaker
+                            and .4 <= flat_words[start]["start"] - flat_words[k]["start"] <= 1.2
+                            and re.fullmatch(r"[一-鿿]{2,4}は[、,]?", "".join(w["word"] for w in flat_words[k:start]))
+                            and re.search(r"(じゃん|ですよね|ですか)[、。？?]?$",
+                                          "".join(w["word"] for w in flat_words[max(0, k - 5):k]))):
+                        flat_labels[k:start] = [speaker] * (start - k)
+                    tail = "".join(w["word"] for w in flat_words[max(0, start - 6):start])
+                    match = re.search(r"(?:分かります|わかります|分かりました|わかりました)[、,，]$", tail)
+                    if match:
+                        k, length = start, 0
+                        while k and length < len(match[0]):
+                            k -= 1
+                            length += len(flat_words[k]["word"])
+                        if (length == len(match[0]) and flat_words[start - 1]["end"] - flat_words[k]["start"] <= 1.
+                                and flat_words[start]["start"] - flat_words[start - 1]["end"] < .22):
+                            flat_labels[k:start] = [speaker] * (start - k)
+                # 返事の直前にある「〜と思います」「〜ですかね」まで返答者に
+                # 吸収されたときは、直前の複数語が同じ話者ならその境界を戻す。
+                if start >= 2 and original_labels[start - 1] == original_labels[start - 2] != speaker:
+                    tail = "".join(w["word"] for w in flat_words[max(0, start - 4):start])
+                    if _TURN_END.search(tail.rstrip()):
+                        k = start - 1
+                        while (k >= 0 and original_labels[k] == original_labels[start - 1]
+                               and flat_labels[k] == speaker):
+                            flat_labels[k] = original_labels[k]
+                            k -= 1
+        _split_uncertain_replies(flat_words, flat_labels, original_labels, spans)
 
     utterances = []
     cur = None
@@ -249,9 +466,12 @@ def build_utterances(segments: list[dict], word_speakers: dict | None,
 def count_edited(utterances: list[dict], normalize=None) -> int:
     """本文が単語データ（音声認識の結果）と食い違う発言の数＝AI校正・手修正された発言。
     normalize: 自動で掛かる置換（人名の別名・用語の直し）を単語側にも掛ける関数"""
-    clean = lambda s: re.sub(r"[\s、。？！?!，,]", "", s or "")
+    def clean(s):
+        return re.sub(r"[\s、。？！?!，,]", "", s or "")
+
     norm = normalize or (lambda s: s)
     return sum(1 for u in utterances if u.get("words")
+               and not (u.get("recognized_text") and u.get("text") == u["recognized_text"])
                and clean(u.get("text")) != clean(norm("".join(w.get("word", "") for w in u["words"]))))
 
 
@@ -262,7 +482,8 @@ def relabel_preserving_edits(utterances: list[dict], labels: dict, threshold=0.5
     result = []
     for i, original in enumerate(utterances):
         speakers = labels.get(i) or [original.get("speaker", "")]
-        edited = original.get("human") or original.get("proofread") or count_edited([original])
+        edited = (original.get("human") or original.get("proofread")
+                  or original.get("recognized_text") or count_edited([original]))
         if edited or not original.get("words"):
             u = copy.deepcopy(original)
             weights = defaultdict(float)
@@ -271,6 +492,7 @@ def relabel_preserving_edits(utterances: list[dict], labels: dict, threshold=0.5
                 speaker = speakers[j] if j < len(speakers) else speakers[0]
                 weights[speaker] += max(0.01, word["end"] - word["start"])
             u["speaker"] = max(weights, key=weights.get)
+            u.pop("speaker_inferred", None)
             result.append(u)
         else:
             result.extend(build_utterances([original], {0: speakers}, threshold))
@@ -395,8 +617,8 @@ def replace_text(utterances: list[dict], wrong: str, right: str) -> int:
 
 
 def needs_review(u: dict) -> bool:
-    """聞き取りが不明瞭（赤字）・AI校正の再確認がある発言か"""
-    return RED_OPEN in (u.get("marked") or "") or bool(u.get("proofread_pending"))
+    """聞き取りが不明瞭（赤字）・話者未確定・AI校正の再確認がある発言か"""
+    return u.get("speaker") == "不明" or RED_OPEN in (u.get("marked") or "") or bool(u.get("proofread_pending"))
 
 
 def next_review_index(utterances: list[dict], after: int) -> int | None:
@@ -539,6 +761,7 @@ def sentence_rows(utterances: list[dict]) -> list[dict]:
                 rows.append({"start": times[lo][0] if times else u["start"],
                              "end": times[hi - 1][1] if times else u["end"],
                              "speaker": u.get("speaker", ""),
+                             "speaker_inferred": bool(u.get("speaker_inferred")),
                              "utterance_index": ui, "review_pending": bool(u.get("proofread_pending")),
                              "text": text[lo:hi], "marked": frag.replace(RED_OPEN + RED_CLOSE, "")})
             start = cut
@@ -671,7 +894,9 @@ def render_html(utterances: list[dict], audio_url: str = "") -> str:
             )
         out.append("</div>")
     rows = sentence_rows(utterances)
-    needs_review = lambda row: RED_OPEN in row["marked"] or row["review_pending"]
+    def needs_review(row):
+        return row["speaker"] == "不明" or RED_OPEN in row["marked"] or row["review_pending"]
+
     review_count = sum(needs_review(row) for row in rows)
     if review_count:
         next_js = (
@@ -683,7 +908,7 @@ def render_html(utterances: list[dict], audio_url: str = "") -> str:
         out.append(f'<div class="st-review-bar"><strong>要確認 {review_count}箇所</strong>'
                    f'<button type="button" onclick="{html.escape(next_js, quote=True)}">次の要確認へ</button>'
                    '<span class="st-review-position" role="status" aria-live="polite"></span></div>')
-    legend = "「要確認」は聞き取りが不明瞭・AIの推測・校正の再確認がある箇所。本文の該当部分は赤字と下線で表示します。"
+    legend = "「要確認」は聞き取りが不明瞭・AIの推測・校正の再確認がある箇所です。「話者未確定」の名前は発言ごとに修正できます。"
     if audio_url:
         legend += "　・　時刻をクリックするとその位置から再生"
     out.append(f'<div class="st-legend">{legend}</div>')
@@ -699,8 +924,10 @@ def render_html(utterances: list[dict], audio_url: str = "") -> str:
         turn = " st-turn" if prev is not None and sp != prev else ""
         prev = sp
         review = needs_review(r)
-        badge = ('<span class="st-review-badge">AI校正の再確認</span>' if r["review_pending"] else
-                 '<span class="st-review-badge">要確認</span>') if review else ""
+        reason = "AI校正の再確認" if r["review_pending"] else "要確認"
+        if sp == "不明":
+            reason = "話者未確定" + ("・AI校正の再確認" if r["review_pending"] else "")
+        badge = f'<span class="st-review-badge">{reason}</span>' if review else ""
         # 「✎ 修正」で、その発言を「修正」タブの1件ずつの編集欄に開く（番号を window に置いて、
         # 画面外の Gradio ボタン #st-item-pick-btn を押す。ボタン側の js が値を Gradio に渡す）
         pick_js = html.escape(
@@ -716,7 +943,8 @@ def render_html(utterances: list[dict], audio_url: str = "") -> str:
         attrs = f' type="button" aria-label="{format_hms(r["start"])}から再生"' if audio_url else ""
         out.append(f'<{tag} class="st-time"{attrs}{onclick}>{format_srt_time(r["start"])} --&gt; '
                    f'{format_srt_time(r["end"])}</{tag}>')
-        label = f'<span class="st-sp" style="color:{c}">{html.escape(sp)}:</span> ' if sp else ""
+        hint = "（推定）" if r["speaker_inferred"] else ""
+        label = f'<span class="st-sp" style="color:{c}">{html.escape(sp)}{hint}:</span> ' if sp else ""
         out.append(f'<div class="st-text">{label}{_escape_keep_red(r["marked"])}</div></div>')
     out.append("</div></div>")
     return "".join(out)
@@ -968,7 +1196,7 @@ def parse_srt(text: str, known_speakers=None) -> list[dict]:
     cues = []
     blocks = re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("﻿", ""))
     for block in blocks:
-        lines = [l for l in block.strip().split("\n") if l.strip()]
+        lines = [line for line in block.strip().split("\n") if line.strip()]
         for idx, line in enumerate(lines):
             m = _SRT_TIME_RE.search(line)
             if m:
@@ -999,7 +1227,7 @@ def validate_cues(cues: list[dict], opts: dict | None = None) -> list[str]:
             warns.append(f"#{i}: 終了時刻が開始時刻以前です")
         elif chars / dur > 12:
             warns.append(f"#{i}: 読む速度が速すぎます（{chars / dur:.1f}文字/秒）")
-        if any(len(l) > o["max_chars_line"] + 4 for l in text.split("\n")):
+        if any(len(line) > o["max_chars_line"] + 4 for line in text.split("\n")):
             warns.append(f"#{i}: 1行が長すぎます")
         if text.count("\n") + 1 > o["max_lines"]:
             warns.append(f"#{i}: 行数が多すぎます")
